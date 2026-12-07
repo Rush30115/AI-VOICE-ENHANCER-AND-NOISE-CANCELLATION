@@ -1,0 +1,28 @@
+menu "AI Speech Enhancement Configuration"
+
+    config SPEECH_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "YourWiFiSSID"
+        help
+            SSID of the Wi-Fi network shared with the laptop server.
+
+    config SPEECH_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default "YourWiFiPassword"
+        help
+            Password for the Wi-Fi network.
+
+    config SPEECH_SERVER_IP
+        string "Laptop Server IP"
+        default "192.168.1.100"
+        help
+            IPv4 address of the laptop running src/server.py.
+
+    config SPEECH_SERVER_PORT
+        int "Laptop Server TCP Port"
+        default 5005
+        range 1024 65535
+        help
+            TCP port on which src/server.py is listening.
+
+endmenu
