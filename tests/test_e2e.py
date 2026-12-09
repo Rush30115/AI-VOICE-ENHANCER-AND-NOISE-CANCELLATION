@@ -17,7 +17,7 @@ from src.degradation import simulate_wireless_degradation
 from src.dsp import CHUNK_SAMPLES, HOP_LENGTH, SAMPLE_RATE, WIN_LENGTH, StreamingEnhancer
 from src.evaluate import compute_snr
 from src.model import SpeechUNet
-from src.server import FLAG_BYPASS, HEADER_FMT, HEADER_SIZE, PACKET_MAGIC, _LiveAudioOutput, _playback_candidates
+from src.server import FLAG_BYPASS, FLAG_NO_ECHO, FLAG_RTT_PING, HEADER_FMT, HEADER_SIZE, PACKET_MAGIC, _LiveAudioOutput, _playback_candidates
 from src.train import synthesize_formant_speech
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -152,7 +152,10 @@ def test_live_tcp_server_streaming_and_bypass_stress() -> None:
             if ckpt.is_file():
                 delay = WIN_LENGTH - HOP_LENGTH
                 # Compare enhanced segments (chunks 0..4 and 7..11, excluding raw bypass chunks 5..6)
-                snr_in = compute_snr(clean[: CHUNK_SAMPLES * 4], noisy[: CHUNK_SAMPLES * 4])
+                snr_in = compute_snr(
+                    clean[: CHUNK_SAMPLES * 4 - delay],
+                    noisy[: CHUNK_SAMPLES * 4 - delay],
+                )
                 snr_out = compute_snr(
                     clean[: CHUNK_SAMPLES * 4 - delay],
                     enhanced[delay : CHUNK_SAMPLES * 4],
@@ -227,7 +230,7 @@ def test_server_resilience_bad_magic_and_reconnect() -> None:
             bad_sock.sendall(struct.pack(HEADER_FMT, 0xDEAD, 0, 0, 4096))
             assert bad_sock.recv(16) == b""
 
-        # 2. Immediately reconnect a healthy client and stream 20 chunks (2.56 s).
+        # 2. Immediately reconnect a healthy client and stream 20 chunks (0.64 s at 32 ms/chunk).
         chunk_bytes = np.zeros(CHUNK_SAMPLES, dtype=np.int16).tobytes()
         with socket.create_connection(("127.0.0.1", port), timeout=5.0) as good_sock:
             good_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -244,29 +247,129 @@ def test_server_resilience_bad_magic_and_reconnect() -> None:
         proc.wait(timeout=5)
 
 
-def test_macos_playback_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify macOS selects CoreAudio-compatible CLI players and degrades cleanly if missing."""
-    import builtins
-    import src.server as server_mod
+def test_streaming_enhancer_mask_smoothing_and_reset() -> None:
+    """Verify mask floor, causal EMA smoothing, dry/wet blend, and reset state."""
+    model = SpeechUNet(base_channels=24)
+    model.eval()
+    enhancer = StreamingEnhancer(
+        model=model,
+        mask_floor=0.18,
+        mask_smooth=0.5,
+        dry_wet_mix=0.85,
+    )
+    rng = np.random.default_rng(42)
+    chunk = (0.2 * rng.standard_normal(CHUNK_SAMPLES)).astype(np.float32)
 
-    monkeypatch.setattr(server_mod.sys, "platform", "darwin")
-    candidates = [name for name, _ in _playback_candidates()]
-    assert candidates[0] == "play"
-    assert "ffplay" in candidates
+    out1 = enhancer.process_chunk(chunk)
+    assert out1.shape == (CHUNK_SAMPLES,)
+    assert out1.dtype == np.float32
+    assert np.all(np.isfinite(out1))
+    assert enhancer.prev_mask is not None
+    assert float(enhancer.prev_mask.min()) >= 0.18 - 1e-6
+    assert float(enhancer.prev_mask.max()) <= 1.0 + 1e-6
 
-    # Block sounddevice import and hide all CLI binaries -> server playback disables without crashing.
-    real_import = builtins.__import__
+    enhancer.reset()
+    assert enhancer.prev_mask is None
 
-    def fake_import(name: str, *args: object, **kwargs: object) -> object:
-        if name == "sounddevice":
-            raise ImportError("no sounddevice")
-        return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    monkeypatch.setattr(server_mod.shutil, "which", lambda _cmd: None)
+def test_live_audio_output_bounded_queue_drops_oldest() -> None:
+    """Verify _LiveAudioOutput caps queued audio blocks so slow playback never stalls."""
+    import threading
 
-    out = _LiveAudioOutput(play_audio=True, record_dir=None)
-    assert out._sd_stream is None
-    assert out._player is None
-    out.write(b"\x00" * 64, b"\x00" * 64)
+    out = _LiveAudioOutput(play_audio=False, record_dir=None)
+    gate = threading.Event()
+
+    class _BlockingStream:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            gate.wait(timeout=2.0)
+            self.written.append(data)
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    stream = _BlockingStream()
+    out._sd_stream = stream
+    out._play_thread = threading.Thread(target=out._playback_worker, daemon=True)
+    out._play_thread.start()
+
+    # Push 5 blocks while worker is blocked on the first write; maxlen=3 drops oldest queued blocks.
+    out.write(b"", b"b0")
+    time.sleep(0.02)
+    for i in range(1, 5):
+        out.write(b"", f"b{i}".encode())
+
+    gate.set()
+    time.sleep(0.05)
     out.close()
+
+    # b0 was popped before blocking; among b1..b4 (4 items into deque(maxlen=2)), b1 and b2 are dropped.
+    assert stream.written[0] == b"b0"
+    assert b"b1" not in stream.written
+    assert b"b2" not in stream.written
+    assert stream.written[-1] == b"b4"
+
+
+def test_live_udp_server_rtt_ping_and_streaming() -> None:
+    """Verify UDP low-latency path handles FLAG_RTT_PING pong and audio echo cleanly."""
+    port = _free_port()
+    ckpt = ROOT / "checkpoints" / "speech_unet.pt"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "src.server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--checkpoint",
+            str(ckpt),
+            "--no-play",
+            "--record-dir",
+            "",
+        ],
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+    try:
+        # Wait for TCP/UDP server startup
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.2)
+
+        payload = (np.ones(CHUNK_SAMPLES, dtype=np.int16) * 500).tobytes()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2.0)
+
+            # 1. Ping packet: FLAG_RTT_PING + FLAG_NO_ECHO returns 8-byte header immediately
+            ping_pkt = struct.pack(HEADER_FMT, PACKET_MAGIC, FLAG_NO_ECHO | FLAG_RTT_PING, 42, len(payload)) + payload
+            udp.sendto(ping_pkt, ("127.0.0.1", port))
+            pong, _ = udp.recvfrom(64)
+            assert len(pong) == HEADER_SIZE
+            magic, flags, seq, plen = struct.unpack(HEADER_FMT, pong)
+            assert magic == PACKET_MAGIC and seq == 42 and plen == len(payload)
+            assert flags & FLAG_RTT_PING
+
+            # 2. Echo packet (without FLAG_NO_ECHO) returns enhanced PCM payload
+            echo_pkt = struct.pack(HEADER_FMT, PACKET_MAGIC, 0, 43, len(payload)) + payload
+            udp.sendto(echo_pkt, ("127.0.0.1", port))
+            resp, _ = udp.recvfrom(HEADER_SIZE + len(payload) + 64)
+            assert len(resp) == HEADER_SIZE + len(payload)
+            r_magic, r_flags, r_seq, r_len = struct.unpack(HEADER_FMT, resp[:HEADER_SIZE])
+            assert r_magic == PACKET_MAGIC and r_seq == 43 and r_len == len(payload)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

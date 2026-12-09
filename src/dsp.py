@@ -10,7 +10,7 @@ SAMPLE_RATE = 16000
 N_FFT = 512
 HOP_LENGTH = 128
 WIN_LENGTH = 512
-CHUNK_SAMPLES = 2048  # 128 ms @ 16 kHz
+CHUNK_SAMPLES = 256  # 16 ms @ 16 kHz
 
 
 def _periodic_hann(length: int) -> np.ndarray:
@@ -77,12 +77,18 @@ class StreamingEnhancer:
         n_fft: int = N_FFT,
         hop_length: int = HOP_LENGTH,
         win_length: int = WIN_LENGTH,
+        mask_floor: float = 0.18,
+        mask_smooth: float = 0.5,
+        dry_wet_mix: float = 0.85,
     ) -> None:
         self.model = model
         self.device = torch.device(device)
         self.n_fft = n_fft
         self.hop = hop_length
         self.win_len = win_length
+        self.mask_floor = float(mask_floor)
+        self.mask_smooth = float(mask_smooth)
+        self.dry_wet_mix = float(dry_wet_mix)
 
         self.window = _periodic_hann(win_length)
         self.win_sq = self.window * self.window
@@ -94,6 +100,7 @@ class StreamingEnhancer:
         self.ola_buf = np.zeros(win_length - hop_length, dtype=np.float32)
         self.norm_buf = np.zeros(win_length - hop_length, dtype=np.float32)
         self.mag_hist = np.zeros((self.n_freq, self.context_frames), dtype=np.float32)
+        self.prev_mask: np.ndarray | None = None
         self._hp_sos = butter(2, 85.0, btype="high", fs=SAMPLE_RATE, output="sos")
         self._hp_zi = sosfilt_zi(self._hp_sos).astype(np.float32) * 0.0
 
@@ -102,6 +109,7 @@ class StreamingEnhancer:
         self.ola_buf.fill(0.0)
         self.norm_buf.fill(0.0)
         self.mag_hist.fill(0.0)
+        self.prev_mask = None
         self._hp_zi.fill(0.0)
 
     def process_chunk(self, chunk: np.ndarray, bypass: bool = False) -> np.ndarray:
@@ -145,7 +153,18 @@ class StreamingEnhancer:
                 mag_t = torch.from_numpy(ctx_mag).to(self.device).unsqueeze(0).unsqueeze(0)
                 feat = torch.log1p(mag_t)
                 mask = self.model(feat).squeeze(0).squeeze(0)[:, -n_frames:].cpu().numpy()
-                mag = mag * mask
+
+            # Floor and temporally smooth the mask to avoid hollow/phasey artifacts on noisy phase.
+            mask = np.clip(mask, self.mask_floor, 1.0).astype(np.float32)
+            smoothed_mask = np.empty_like(mask)
+            prev = mask[:, 0] if self.prev_mask is None else self.prev_mask
+            alpha = self.mask_smooth
+            one_minus_alpha = 1.0 - alpha
+            for t in range(n_frames):
+                prev = alpha * prev + one_minus_alpha * mask[:, t]
+                smoothed_mask[:, t] = prev
+            self.prev_mask = prev.copy()
+            mag = mag * smoothed_mask
 
         enh_spec = (mag * phase).T  # (T, F)
         enh_frames = np.fft.irfft(enh_spec, n=self.n_fft, axis=-1)[:, : self.win_len]
@@ -169,4 +188,7 @@ class StreamingEnhancer:
         self.norm_buf = norm_acc[n_samples:].copy()
 
         emitted = out_acc[:n_samples] / np.maximum(norm_acc[:n_samples], 1e-6)
+        if self.model is not None:
+            # stream[:n_samples] is aligned to the OLA group delay (win_len - hop).
+            emitted = self.dry_wet_mix * emitted + (1.0 - self.dry_wet_mix) * stream[:n_samples]
         return np.clip(emitted, -1.0, 1.0).astype(np.float32)
