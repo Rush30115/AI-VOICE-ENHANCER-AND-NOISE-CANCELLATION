@@ -17,7 +17,7 @@ from src.degradation import simulate_wireless_degradation
 from src.dsp import CHUNK_SAMPLES, HOP_LENGTH, SAMPLE_RATE, WIN_LENGTH, StreamingEnhancer
 from src.evaluate import compute_snr
 from src.model import SpeechUNet
-from src.server import FLAG_BYPASS, HEADER_FMT, HEADER_SIZE, PACKET_MAGIC
+from src.server import FLAG_BYPASS, HEADER_FMT, HEADER_SIZE, PACKET_MAGIC, _LiveAudioOutput, _playback_candidates
 from src.train import synthesize_formant_speech
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -163,6 +163,34 @@ def test_live_tcp_server_streaming_and_bypass_stress() -> None:
         proc.wait(timeout=5)
 
 
+def test_macos_playback_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify macOS selects CoreAudio-compatible CLI players and degrades cleanly if missing."""
+    import builtins
+    import src.server as server_mod
+
+    monkeypatch.setattr(server_mod.sys, "platform", "darwin")
+    candidates = [name for name, _ in _playback_candidates()]
+    assert candidates[0] == "play"
+    assert "ffplay" in candidates
+
+    # Block sounddevice import and hide all CLI binaries -> server playback disables without crashing.
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "sounddevice":
+            raise ImportError("no sounddevice")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(server_mod.shutil, "which", lambda _cmd: None)
+
+    out = _LiveAudioOutput(play_audio=True, record_dir=None)
+    assert out._sd_stream is None
+    assert out._player is None
+    out.write(b"\x00" * 64, b"\x00" * 64)
+    out.close()
+
+
 def test_server_resilience_bad_magic_and_reconnect() -> None:
     """Server rejects malformed packets cleanly and continues serving subsequent clients."""
     port = _free_port()
@@ -214,3 +242,31 @@ def test_server_resilience_bad_magic_and_reconnect() -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_macos_playback_backend_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify macOS selects CoreAudio-compatible CLI players and degrades cleanly if missing."""
+    import builtins
+    import src.server as server_mod
+
+    monkeypatch.setattr(server_mod.sys, "platform", "darwin")
+    candidates = [name for name, _ in _playback_candidates()]
+    assert candidates[0] == "play"
+    assert "ffplay" in candidates
+
+    # Block sounddevice import and hide all CLI binaries -> server playback disables without crashing.
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "sounddevice":
+            raise ImportError("no sounddevice")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(server_mod.shutil, "which", lambda _cmd: None)
+
+    out = _LiveAudioOutput(play_audio=True, record_dir=None)
+    assert out._sd_stream is None
+    assert out._player is None
+    out.write(b"\x00" * 64, b"\x00" * 64)
+    out.close()

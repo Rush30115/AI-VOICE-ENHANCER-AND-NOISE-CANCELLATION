@@ -8,6 +8,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -16,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from src.dsp import CHUNK_SAMPLES, SAMPLE_RATE, StreamingEnhancer
+from src.dsp import CHUNK_SAMPLES, HOP_LENGTH, N_FFT, SAMPLE_RATE, StreamingEnhancer
 from src.model import SpeechUNet
 
 PACKET_MAGIC = 0xA15E
@@ -57,32 +58,70 @@ def load_model(checkpoint_path: str | Path | None, device: torch.device) -> Spee
     return model
 
 
+def _playback_candidates() -> list[tuple[str, list[str]]]:
+    """Return ordered (backend_name, argv) candidates for raw s16le mono playback."""
+    rate = str(SAMPLE_RATE)
+    sox_play = (
+        "play",
+        ["play", "-q", "-t", "raw", "-r", rate, "-e", "signed-integer", "-b", "16", "-c", "1", "-"],
+    )
+    ffplay = (
+        "ffplay",
+        [
+            "ffplay",
+            "-nodisp",
+            "-autoexit",
+            "-loglevel",
+            "quiet",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "s16le",
+            "-ar",
+            rate,
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+        ],
+    )
+    paplay = (
+        "paplay",
+        [
+            "paplay",
+            "--raw",
+            f"--rate={SAMPLE_RATE}",
+            "--channels=1",
+            "--format=s16le",
+            "--latency-msec=250",
+        ],
+    )
+    aplay = (
+        "aplay",
+        ["aplay", "-q", "-f", "S16_LE", "-r", rate, "-c", "1", "-t", "raw", "-"],
+    )
+    if sys.platform == "darwin":
+        return [sox_play, ffplay, paplay]
+    return [paplay, aplay, sox_play, ffplay]
+
+
 class _LiveAudioOutput:
-    """Optional live speaker playback (paplay) and WAV recording per client."""
+    """Optional cross-platform live speaker playback and WAV recording per client."""
 
     def __init__(self, play_audio: bool, record_dir: Path | None) -> None:
+        self._sd_stream = None
         self._player: subprocess.Popen[bytes] | None = None
         self._raw_wav: wave.Wave_write | None = None
         self._enh_wav: wave.Wave_write | None = None
 
-        if play_audio and shutil.which("paplay"):
-            try:
-                self._player = subprocess.Popen(
-                    [
-                        "paplay",
-                        "--raw",
-                        f"--rate={SAMPLE_RATE}",
-                        "--channels=1",
-                        "--format=s16le",
-                        "--latency-msec=250",
-                    ],
-                    stdin=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError as exc:
-                logger.warning("Could not start paplay for live playback: %s", exc)
-        elif play_audio:
-            logger.warning("paplay not found; live speaker playback disabled")
+        if play_audio:
+            self._init_playback()
 
         if record_dir is not None:
             record_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +131,45 @@ class _LiveAudioOutput:
             self._raw_wav = self._open_wav(raw_path)
             self._enh_wav = self._open_wav(enh_path)
             logger.info("Recording stream to %s and %s", raw_path, enh_path)
+
+    def _init_playback(self) -> None:
+        try:
+            import sounddevice as sd
+
+            stream = sd.RawOutputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=CHUNK_SAMPLES,
+            )
+            stream.start()
+            self._sd_stream = stream
+            logger.info("Live speaker playback enabled via sounddevice")
+            return
+        except Exception as exc:
+            logger.debug("sounddevice unavailable (%s); trying CLI audio players", exc)
+
+        for name, cmd in _playback_candidates():
+            if not shutil.which(name):
+                continue
+            try:
+                self._player = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                logger.info("Live speaker playback enabled via %s", name)
+                return
+            except OSError as exc:
+                logger.warning("Could not start %s for live playback: %s", name, exc)
+
+        hint = (
+            "install 'sounddevice' or 'brew install sox'"
+            if sys.platform == "darwin"
+            else "install 'sounddevice', 'paplay', or 'sox'"
+        )
+        logger.warning("No audio playback backend found (%s); live speaker playback disabled", hint)
 
     @staticmethod
     def _open_wav(path: Path) -> wave.Wave_write:
@@ -106,11 +184,17 @@ class _LiveAudioOutput:
             self._raw_wav.writeframes(raw_bytes)
         if self._enh_wav is not None:
             self._enh_wav.writeframes(out_bytes)
-        if self._player is not None and self._player.stdin is not None:
+        if self._sd_stream is not None:
+            try:
+                self._sd_stream.write(out_bytes)
+            except Exception as exc:
+                logger.warning("sounddevice playback stopped: %s", exc)
+                self._sd_stream = None
+        elif self._player is not None and self._player.stdin is not None:
             try:
                 self._player.stdin.write(out_bytes)
                 self._player.stdin.flush()
-            except BrokenPipeError:
+            except (BrokenPipeError, OSError):
                 self._player = None
 
     def close(self) -> None:
@@ -120,6 +204,13 @@ class _LiveAudioOutput:
                     wf.close()
                 except OSError:
                     pass
+        if self._sd_stream is not None:
+            try:
+                self._sd_stream.stop()
+                self._sd_stream.close()
+            except Exception:
+                pass
+            self._sd_stream = None
         if self._player is not None:
             try:
                 if self._player.stdin is not None:
@@ -215,8 +306,8 @@ def run_server(
     logger.info("Starting Speech Enhancement Server on %s:%d (device=%s)", host, port, device)
 
     model = load_model(checkpoint, device)
-    # Warm up CUDA/CPU kernels so the first live chunk has zero JIT spike.
-    dummy = torch.zeros(1, 1, 257, CHUNK_SAMPLES // 128, device=device)
+    # Warm up CUDA/CPU kernels with the exact context+chunk shape (257 x 48) so chunk 0 has no JIT spike.
+    dummy = torch.zeros(1, 1, N_FFT // 2 + 1, 32 + CHUNK_SAMPLES // HOP_LENGTH, device=device)
     with torch.no_grad():
         _ = model(dummy)
 
